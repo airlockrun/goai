@@ -142,57 +142,27 @@ func StreamText(ctx context.Context, input stream.Input) (*stream.Result, error)
 				stepUsage           stream.Usage
 				replayEvents        []stream.Event
 			)
+			validationErrors := make(map[string]error)
+			seenToolCallIDs := make(map[string]bool)
 
 			for event := range events {
 				if e, ok := event.Data.(stream.ToolCallEvent); ok && !e.ProviderExecuted {
-					var repair tool.RepairToolCallFunc
-					validatedInput := e.Input
-					if input.RepairToolCall != nil {
-						repair = func(failed tool.RepairToolCallContext) (*tool.RawToolCall, error) {
-							repaired, repairErr := input.RepairToolCall(stream.FailedToolCall{
-								ToolCallID: failed.ToolCall.ToolCallID,
-								ToolName:   failed.ToolCall.ToolName,
-								Input:      json.RawMessage(failed.ToolCall.Input),
-								Error:      failed.Error,
-							})
-							if repairErr != nil || repaired == nil {
-								return nil, repairErr
-							}
-							validatedInput = repaired.Input
-							return &tool.RawToolCall{
-								Type:             "tool-call",
-								ToolCallID:       failed.ToolCall.ToolCallID,
-								ToolName:         repaired.ToolName,
-								Input:            string(repaired.Input),
-								ProviderMetadata: failed.ToolCall.ProviderMetadata,
-							}, nil
-						}
-					}
-					parsed := tool.ParseToolCall(tool.ParseToolCallOptions{
-						ToolCall: tool.RawToolCall{
-							Type:             "tool-call",
-							ToolCallID:       e.ToolCallID,
-							ToolName:         e.ToolName,
-							Input:            string(e.Input),
-							ProviderMetadata: e.ProviderMetadata,
-						},
-						Tools:          advertisedTools,
-						RepairToolCall: repair,
-						System:         input.Instructions,
-						Messages:       currentInput.Messages,
-					})
-					if parsed.Invalid {
+					if e.ToolCallID == "" || e.ToolName == "" || seenToolCallIDs[e.ToolCallID] {
 						go drainEvents(ctx, events)
-						emitError(parsed.Error)
+						emitError(fmt.Errorf("invalid tool call identity: id=%q name=%q", e.ToolCallID, e.ToolName))
 						return
 					}
-					if len(validatedInput) == 0 {
-						validatedInput = json.RawMessage(`{}`)
+					seenToolCallIDs[e.ToolCallID] = true
+					validated, validationErr := validateToolCall(e, advertisedTools, &currentInput)
+					if validationErr != nil {
+						if !goaierrors.IsNoSuchToolError(validationErr) && !goaierrors.IsInvalidToolInputError(validationErr) {
+							go drainEvents(ctx, events)
+							emitError(validationErr)
+							return
+						}
+						validationErrors[e.ToolCallID] = validationErr
 					}
-					e.ToolName = parsed.ToolName
-					e.Input = validatedInput
-					e.ProviderMetadata = parsed.ProviderMetadata
-					event.Data = e
+					event.Data = validated
 				}
 				switch event.Data.(type) {
 				case stream.TextDeltaEvent, stream.ReasoningDeltaEvent, stream.ReasoningEndEvent, stream.ToolCallEvent, stream.ToolResultEvent, stream.ToolErrorEvent:
@@ -224,7 +194,7 @@ func StreamText(ctx context.Context, input stream.Input) (*stream.Result, error)
 					}
 				case stream.ToolCallEvent:
 					refined := e.Input
-					if input.RefineToolInput != nil && !e.ProviderExecuted {
+					if input.RefineToolInput != nil && !e.ProviderExecuted && validationErrors[e.ToolCallID] == nil {
 						r, refineErr := input.RefineToolInput(e.ToolName, e.Input)
 						if refineErr != nil {
 							err := fmt.Errorf("refineToolInput(%s): %w", e.ToolName, refineErr)
@@ -300,7 +270,7 @@ func StreamText(ctx context.Context, input stream.Input) (*stream.Result, error)
 					executor = tool.NewLocalExecutor(input.Tools, input.ActiveTools)
 				}
 				var toolExecErr error
-				stepToolResults, toolExecErr = executeTools(ctx, executor, stepToolCalls, input.ToolCallExecutionMode)
+				stepToolResults, toolExecErr = executeTools(ctx, executor, stepToolCalls, input.ToolCallExecutionMode, validationErrors)
 				if toolExecErr != nil {
 					// Emit partial results first (tools completed before the error)
 					for _, tr := range stepToolResults {
@@ -737,6 +707,10 @@ func GenerateText(ctx context.Context, input stream.Input) (*GenerateTextResult,
 	for {
 		// Build CallOptions from Input (this is what providers receive)
 		callOptions := buildCallOptions(&currentInput)
+		advertisedTools := make(tool.Set, len(callOptions.Tools))
+		for _, advertised := range callOptions.Tools {
+			advertisedTools[advertised.Name] = advertised
+		}
 
 		if input.OnStepStart != nil {
 			input.OnStepStart(stream.StepStartData{StepNumber: stepNumber, Messages: currentInput.Messages})
@@ -761,7 +735,25 @@ func GenerateText(ctx context.Context, input stream.Input) (*GenerateTextResult,
 			replayEvents        []stream.Event
 		)
 
+		validationErrors := make(map[string]error)
+		seenToolCallIDs := make(map[string]bool)
 		for event := range events {
+			if e, ok := event.Data.(stream.ToolCallEvent); ok && !e.ProviderExecuted {
+				if e.ToolCallID == "" || e.ToolName == "" || seenToolCallIDs[e.ToolCallID] {
+					go drainEvents(ctx, events)
+					return nil, fmt.Errorf("invalid tool call identity: id=%q name=%q", e.ToolCallID, e.ToolName)
+				}
+				seenToolCallIDs[e.ToolCallID] = true
+				validated, validationErr := validateToolCall(e, advertisedTools, &currentInput)
+				if validationErr != nil {
+					if !goaierrors.IsNoSuchToolError(validationErr) && !goaierrors.IsInvalidToolInputError(validationErr) {
+						go drainEvents(ctx, events)
+						return nil, validationErr
+					}
+					validationErrors[e.ToolCallID] = validationErr
+				}
+				event.Data = validated
+			}
 			switch event.Data.(type) {
 			case stream.TextDeltaEvent, stream.ReasoningDeltaEvent, stream.ReasoningEndEvent, stream.ToolCallEvent, stream.ToolResultEvent, stream.ToolErrorEvent:
 				replayEvents = append(replayEvents, event)
@@ -789,7 +781,7 @@ func GenerateText(ctx context.Context, input stream.Input) (*GenerateTextResult,
 				}
 			case stream.ToolCallEvent:
 				refined := e.Input
-				if input.RefineToolInput != nil && !e.ProviderExecuted {
+				if input.RefineToolInput != nil && !e.ProviderExecuted && validationErrors[e.ToolCallID] == nil {
 					r, err := input.RefineToolInput(e.ToolName, e.Input)
 					if err != nil {
 						lastError = fmt.Errorf("refineToolInput(%s): %w", e.ToolName, err)
@@ -861,7 +853,7 @@ func GenerateText(ctx context.Context, input stream.Input) (*GenerateTextResult,
 				executor = tool.NewLocalExecutor(input.Tools, input.ActiveTools)
 			}
 			var toolExecErr error
-			stepToolResults, toolExecErr = executeTools(ctx, executor, stepToolCalls, input.ToolCallExecutionMode)
+			stepToolResults, toolExecErr = executeTools(ctx, executor, stepToolCalls, input.ToolCallExecutionMode, validationErrors)
 			if toolExecErr != nil {
 				return nil, toolExecErr
 			}
@@ -1023,20 +1015,93 @@ func hasLocalToolCalls(calls []stream.ToolCall) bool {
 	return false
 }
 
-// executeTools executes local tool calls using the provided executor and returns
-// results in model call order.
-func executeTools(ctx context.Context, executor tool.Executor, toolCalls []stream.ToolCall, mode stream.ToolCallExecutionMode) ([]stream.ToolResultEvent, error) {
-	localCalls := make([]stream.ToolCall, 0, len(toolCalls))
-	for _, tc := range toolCalls {
-		if !tc.ProviderExecuted {
-			localCalls = append(localCalls, tc)
+// validateToolCall uses only provider-advertised tools as the exposure ceiling.
+// Rejected model calls retain their identity and receive an ordinary tool error.
+func validateToolCall(e stream.ToolCallEvent, advertised tool.Set, input *stream.Input) (stream.ToolCallEvent, error) {
+	var repair tool.RepairToolCallFunc
+	validatedInput := e.Input
+	if input.RepairToolCall != nil {
+		repair = func(failed tool.RepairToolCallContext) (*tool.RawToolCall, error) {
+			repaired, err := input.RepairToolCall(stream.FailedToolCall{
+				ToolCallID: failed.ToolCall.ToolCallID,
+				ToolName:   failed.ToolCall.ToolName,
+				Input:      json.RawMessage(failed.ToolCall.Input),
+				Error:      failed.Error,
+			})
+			if err != nil || repaired == nil {
+				return nil, err
+			}
+			validatedInput = repaired.Input
+			return &tool.RawToolCall{
+				Type: "tool-call", ToolCallID: failed.ToolCall.ToolCallID,
+				ToolName: repaired.ToolName, Input: string(repaired.Input),
+				ProviderMetadata: failed.ToolCall.ProviderMetadata,
+			}, nil
 		}
 	}
-	toolCalls = localCalls
-	if mode == stream.ToolCallExecutionAsync {
-		return executeToolsAsync(ctx, executor, toolCalls)
+	parsed := tool.ParseToolCall(tool.ParseToolCallOptions{
+		ToolCall: tool.RawToolCall{
+			Type: "tool-call", ToolCallID: e.ToolCallID, ToolName: e.ToolName,
+			Input: string(e.Input), ProviderMetadata: e.ProviderMetadata,
+		},
+		Tools: advertised, RepairToolCall: repair,
+		System: input.Instructions, Messages: input.Messages,
+	})
+	if parsed.Invalid {
+		// A failed repair must not change the rejected call's provider identity
+		// or serialize malformed JSON into the next request or durable history.
+		var object map[string]json.RawMessage
+		if json.Unmarshal(e.Input, &object) != nil || object == nil {
+			e.Input = json.RawMessage(`{}`)
+		}
+		return e, parsed.Error
 	}
-	return executeToolsSync(ctx, executor, toolCalls)
+	if len(validatedInput) == 0 {
+		validatedInput = json.RawMessage(`{}`)
+	}
+	e.ToolName = parsed.ToolName
+	e.Input = validatedInput
+	e.ProviderMetadata = parsed.ProviderMetadata
+	return e, nil
+}
+
+// executeTools executes local tool calls using the provided executor and returns
+// results in model call order.
+func executeTools(ctx context.Context, executor tool.Executor, toolCalls []stream.ToolCall, mode stream.ToolCallExecutionMode, validationErrors map[string]error) ([]stream.ToolResultEvent, error) {
+	localCalls := make([]stream.ToolCall, 0, len(toolCalls))
+	resultsByID := make(map[string]stream.ToolResultEvent)
+	for _, tc := range toolCalls {
+		if tc.ProviderExecuted {
+			continue
+		}
+		if validationErr := validationErrors[tc.ID]; validationErr != nil {
+			// Resolve every rejected call even if an executable sibling suspends.
+			// Such calls must not enter a consumer's pending execution checkpoint.
+			resultsByID[tc.ID] = stream.ToolResultEvent{
+				ToolCallID: tc.ID, ToolName: tc.Name, Input: tc.Input,
+				Output: tool.OutputForError(validationErr),
+			}
+			continue
+		}
+		localCalls = append(localCalls, tc)
+	}
+	var executed []stream.ToolResultEvent
+	var err error
+	if mode == stream.ToolCallExecutionAsync {
+		executed, err = executeToolsAsync(ctx, executor, localCalls)
+	} else {
+		executed, err = executeToolsSync(ctx, executor, localCalls)
+	}
+	for _, result := range executed {
+		resultsByID[result.ToolCallID] = result
+	}
+	results := make([]stream.ToolResultEvent, 0, len(resultsByID))
+	for _, call := range toolCalls {
+		if result, ok := resultsByID[call.ID]; ok && !call.ProviderExecuted {
+			results = append(results, result)
+		}
+	}
+	return results, err
 }
 
 func executeToolsSync(ctx context.Context, executor tool.Executor, toolCalls []stream.ToolCall) ([]stream.ToolResultEvent, error) {

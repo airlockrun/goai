@@ -41,6 +41,13 @@ for event := range result.Events() {
 
 `StreamText` automatically loops through tool calls when `MaxSteps > 1`, executing tools and feeding results back into the model — same shape as the upstream multi-step agent loop.
 
+`StreamText` and `GenerateText` reject unavailable model tool names and malformed
+arguments with paired tool-error results. Rejected calls never reach the executor;
+the model can correct them within `MaxSteps`. Available names come only from the
+tools advertised in that provider request, including `ActiveTools` filtering.
+Executable siblings keep their results without batch replay. Missing or duplicate
+call identities, failed repair callbacks and transport errors remain terminal.
+
 Other top-level functions: `GenerateText`, `GenerateImage`, `GenerateSpeech`, `Transcribe`, `Embed`, `Rerank`.
 
 Streams that close without content or a finish event return an error, including

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	goaierrors "github.com/airlockrun/goai/errors"
@@ -232,13 +233,13 @@ func TestStreamText_ValidatesProviderToolCalls(t *testing.T) {
 		name  string
 		tools tool.Set
 		call  stream.ToolCallEvent
-		want  error
+		want  string
 	}{
-		{name: "namespace", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "tools", Input: json.RawMessage(`{"get_organization":"value"}`)}, want: goaierrors.ErrNoSuchTool},
-		{name: "JavaScript tool binding", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "tools.get_organization", Input: json.RawMessage(`{"identifier":"value"}`)}, want: goaierrors.ErrNoSuchTool},
-		{name: "JavaScript connector binding", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "conn.checko.request", Input: json.RawMessage(`{"path":"/"}`)}, want: goaierrors.ErrNoSuchTool},
-		{name: "malformed arguments", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "run_js", Input: json.RawMessage(`{"code":`)}, want: goaierrors.ErrInvalidToolInput},
-		{name: "no advertised tools", call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "run_js", Input: json.RawMessage(`{}`)}, want: goaierrors.ErrNoSuchTool},
+		{name: "namespace", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "tools", Input: json.RawMessage(`{"get_organization":"value"}`)}, want: "unavailable tool"},
+		{name: "JavaScript tool binding", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "tools.get_organization", Input: json.RawMessage(`{"identifier":"value"}`)}, want: "unavailable tool"},
+		{name: "JavaScript connector binding", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "conn.checko.request", Input: json.RawMessage(`{"path":"/"}`)}, want: "unavailable tool"},
+		{name: "malformed arguments", tools: tool.Set{"run_js": runJS}, call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "run_js", Input: json.RawMessage(`{"code":`)}, want: "Invalid input for tool"},
+		{name: "no advertised tools", call: stream.ToolCallEvent{ToolCallID: "call_1", ToolName: "run_js", Input: json.RawMessage(`{}`)}, want: "unavailable tool"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -257,22 +258,26 @@ func TestStreamText_ValidatesProviderToolCalls(t *testing.T) {
 				t.Fatalf("StreamText() error = %v", err)
 			}
 			var errorEvents, toolEvents int
-			var eventErr error
+			var toolError stream.ToolErrorEvent
 			for event := range result.FullStream {
 				switch event.Type {
 				case stream.EventError:
 					errorEvents++
-					eventErr = event.Data.(stream.ErrorEvent).Error
-				case stream.EventToolCall, stream.EventToolResult:
+				case stream.EventToolCall:
 					toolEvents++
+				case stream.EventToolError:
+					toolError = event.Data.(stream.ToolErrorEvent)
 				}
 			}
 			_, err = result.Text()
-			if !errors.Is(err, tt.want) || len(reported) != 1 || !errors.Is(reported[0], tt.want) {
-				t.Fatalf("terminal error = %v, reported = %v, want %v", err, reported, tt.want)
+			if err != nil || len(reported) != 0 {
+				t.Fatalf("terminal error = %v, reported = %v", err, reported)
 			}
-			if errorEvents != 1 || !errors.Is(eventErr, tt.want) || toolEvents != 0 || len(executor.calls) != 0 {
-				t.Fatalf("error events = %d (%v), tool events = %d, executor calls = %v", errorEvents, eventErr, toolEvents, executor.calls)
+			if errorEvents != 0 || toolError.ToolCallID != tt.call.ToolCallID || toolError.ToolName != tt.call.ToolName || message.ToolOutcome(toolError.Output) != "error" || toolEvents != 1 || len(executor.calls) != 0 {
+				t.Fatalf("error events = %d, tool error = %+v, tool events = %d, executor calls = %v", errorEvents, toolError, toolEvents, executor.calls)
+			}
+			if text := message.ToolOutputText(toolError.Output); !strings.Contains(text, tt.want) {
+				t.Fatalf("tool error = %q, want %q", text, tt.want)
 			}
 		})
 	}
@@ -318,6 +323,117 @@ func TestStreamText_ValidAndRepairedToolCalls(t *testing.T) {
 			}
 			if len(calls) != 1 || calls[0].ToolName != "run_js" || len(executor.calls) != 1 || executor.calls[0] != "run_js" {
 				t.Fatalf("events = %+v, executor calls = %v", calls, executor.calls)
+			}
+		})
+	}
+}
+
+func TestModelToolCallCorrection(t *testing.T) {
+	for _, api := range []string{"stream", "generate"} {
+		for _, mode := range []stream.ToolCallExecutionMode{stream.ToolCallExecutionSync, stream.ToolCallExecutionAsync} {
+			t.Run(api+"/"+string(mode), func(t *testing.T) {
+				var effects atomic.Int32
+				runJS := tool.New("run_js").Schema(json.RawMessage(`{"type":"object"}`)).Execute(func(_ context.Context, _ json.RawMessage, _ tool.CallOptions) (tool.Result, error) {
+					effects.Add(1)
+					return tool.Result{Output: "effect receipt"}, nil
+				}).Build()
+				model := newMockModel(t, testutil.MockConfig{ID: "correction", Responses: []testutil.MockResponse{
+					{Events: []stream.Event{
+						{Type: stream.EventToolCall, Data: stream.ToolCallEvent{ToolCallID: "valid", ToolName: "run_js", Input: json.RawMessage(`{"code":"effect"}`)}},
+						{Type: stream.EventToolCall, Data: stream.ToolCallEvent{ToolCallID: "unknown", ToolName: "platform.inspectApp", Input: json.RawMessage(`{"malformed":`)}},
+						{Type: stream.EventToolCall, Data: stream.ToolCallEvent{ToolCallID: "valid-2", ToolName: "run_js", Input: json.RawMessage(`{"code":"another effect"}`)}},
+						{Type: stream.EventFinish, Data: stream.FinishEvent{FinishReason: stream.FinishReasonToolCalls}},
+					}},
+					{ToolCalls: []stream.ToolCall{{ID: "corrected", Name: "run_js", Input: json.RawMessage(`{"code":"return 1"}`)}}},
+					{Text: "done"},
+				}})
+				input := stream.Input{Model: model, Tools: tool.Set{"run_js": runJS, "hidden": tool.New("hidden").Build()}, ActiveTools: []string{"run_js"}, MaxSteps: 3, ToolCallExecutionMode: mode}
+				if api == "stream" {
+					result, err := StreamText(t.Context(), input)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var errors, corrections int
+					for event := range result.FullStream {
+						if event.Type == stream.EventError {
+							errors++
+						}
+						if event.Type == stream.EventToolError {
+							corrections++
+						}
+					}
+					if text, err := result.Text(); err != nil || text != "done" || errors != 0 || corrections != 1 {
+						t.Fatalf("text=%q error=%v terminal=%d corrections=%d", text, err, errors, corrections)
+					}
+				} else {
+					result, err := GenerateText(t.Context(), input)
+					if err != nil || result.Text != "done" {
+						t.Fatalf("result=%+v error=%v", result, err)
+					}
+				}
+				requests := model.Requests()
+				if effects.Load() != 3 || len(requests) != 3 {
+					t.Fatalf("effects=%d model requests=%d", effects.Load(), len(requests))
+				}
+				var callFound, resultFound bool
+				var receipts int
+				for _, msg := range requests[1].Messages {
+					for _, part := range msg.Content.Parts {
+						switch p := part.(type) {
+						case message.ToolCallPart:
+							if p.ID == "unknown" {
+								callFound = p.Name == "platform.inspectApp" && string(p.Input) == `{}`
+							}
+						case message.ToolResultPart:
+							if p.ToolCallID == "unknown" {
+								text := message.ToolOutputText(p.Output)
+								resultFound = p.ToolName == "platform.inspectApp" && message.ToolOutcome(p.Output) == "error" && strings.Contains(text, "unavailable tool") && strings.Contains(text, "run_js") && !strings.Contains(text, "hidden") && !strings.Contains(text, "Invalid input")
+							}
+							if (p.ToolCallID == "valid" || p.ToolCallID == "valid-2") && message.ToolOutputText(p.Output) == "effect receipt" {
+								receipts++
+							}
+						}
+					}
+				}
+				if !callFound || !resultFound || receipts != 2 {
+					t.Fatalf("paired correction=%v/%v sibling receipts=%d", callFound, resultFound, receipts)
+				}
+			})
+		}
+	}
+}
+
+func TestStreamText_InvalidToolIdentityIsTerminal(t *testing.T) {
+	for _, id := range []string{"", "duplicate"} {
+		t.Run(id, func(t *testing.T) {
+			model := newMockModel(t, testutil.MockConfig{ID: "identity", Default: &testutil.MockResponse{ToolCalls: []stream.ToolCall{
+				{ID: id, Name: "run_js", Input: json.RawMessage(`{}`)},
+				{ID: id, Name: "unknown", Input: json.RawMessage(`{}`)},
+			}}})
+			executor := &recordingToolExecutor{}
+			result, err := StreamText(t.Context(), stream.Input{Model: model, Tools: tool.Set{"run_js": tool.New("run_js").Build()}, Executor: executor, MaxSteps: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range result.FullStream {
+			}
+			if _, err := result.Text(); err == nil || !strings.Contains(err.Error(), "invalid tool call identity") || len(executor.calls) != 0 || len(model.Requests()) != 1 {
+				t.Fatalf("error=%v executions=%v requests=%d", err, executor.calls, len(model.Requests()))
+			}
+		})
+	}
+}
+
+func TestRejectedToolCallSettlesAlongsideFatalSibling(t *testing.T) {
+	for _, mode := range []stream.ToolCallExecutionMode{stream.ToolCallExecutionSync, stream.ToolCallExecutionAsync} {
+		t.Run(string(mode), func(t *testing.T) {
+			executor := &recordingToolExecutor{errors: map[string]error{"gated": markedFatalError{fatal: true}}}
+			results, err := executeTools(t.Context(), executor, []stream.ToolCall{
+				{ID: "gate", Name: "gated", Input: json.RawMessage(`{}`)},
+				{ID: "unknown", Name: "unavailable", Input: json.RawMessage(`{}`)},
+			}, mode, map[string]error{"unknown": &goaierrors.NoSuchToolError{ToolName: "unavailable"}})
+			if err == nil || len(executor.calls) != 1 || executor.calls[0] != "gated" || len(results) != 1 || results[0].ToolCallID != "unknown" || message.ToolOutcome(results[0].Output) != "error" {
+				t.Fatalf("error=%v dispatched=%v results=%+v", err, executor.calls, results)
 			}
 		})
 	}
@@ -1533,7 +1649,7 @@ func TestExecuteTools_OrderedBatch(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			executor := &recordingToolExecutor{responses: tt.responses, errors: tt.errors}
-			results, err := executeTools(context.Background(), executor, toolCalls, stream.ToolCallExecutionSync)
+			results, err := executeTools(context.Background(), executor, toolCalls, stream.ToolCallExecutionSync, nil)
 			if err != nil {
 				t.Fatalf("executeTools() error = %v", err)
 			}
@@ -1583,7 +1699,7 @@ func TestExecuteTools_WrappedFatalError(t *testing.T) {
 			results, err := executeTools(context.Background(), executor, []stream.ToolCall{
 				{ID: "1", Name: "first"},
 				{ID: "2", Name: "second"},
-			}, stream.ToolCallExecutionSync)
+			}, stream.ToolCallExecutionSync, nil)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("executeTools() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -1631,7 +1747,7 @@ func TestExecuteTools_AsyncStartsTogetherAndPreservesResultOrder(t *testing.T) {
 	}
 	done := make(chan execution, 1)
 	go func() {
-		results, err := executeTools(context.Background(), executor, toolCalls, stream.ToolCallExecutionAsync)
+		results, err := executeTools(context.Background(), executor, toolCalls, stream.ToolCallExecutionAsync, nil)
 		done <- execution{results: results, err: err}
 	}()
 
@@ -1695,7 +1811,7 @@ func TestExecuteTools_AsyncRetainsSiblingResultAfterFatalError(t *testing.T) {
 		results, err := executeTools(context.Background(), executor, []stream.ToolCall{
 			{ID: "fatal-1", Name: "fatal"},
 			{ID: "write-1", Name: "write"},
-		}, stream.ToolCallExecutionAsync)
+		}, stream.ToolCallExecutionAsync, nil)
 		done <- execution{results: results, err: err}
 	}()
 
