@@ -4,16 +4,79 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	goaierrors "github.com/airlockrun/goai/errors"
 	"github.com/airlockrun/goai/message"
+	"github.com/airlockrun/goai/provider"
 	"github.com/airlockrun/goai/provider/anthropic"
+	"github.com/airlockrun/goai/provider/openai"
 	"github.com/airlockrun/goai/stream"
 	"github.com/airlockrun/goai/testutil"
 	"github.com/airlockrun/goai/tool"
 )
+
+func TestStreamTextUnavailableToolProviderRoundTrip(t *testing.T) {
+	var calls atomic.Int32
+	requests := make(chan map[string]any, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+		}
+		requests <- request
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch calls.Add(1) {
+		case 1:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"unknown\",\"type\":\"function\",\"function\":{\"name\":\"platform.inspectApp\",\"arguments\":\"{\\\"broken\\\":\"}}]}}]}\n\n")
+		case 2:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"corrected\",\"type\":\"function\",\"function\":{\"name\":\"run_js\",\"arguments\":\"{\\\"code\\\":\\\"return 7;\\\",\\\"description\\\":\\\"Read value\\\"}\"}}]}}]}\n\n")
+		case 3:
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+			return
+		default:
+			t.Error("unexpected model request beyond step budget")
+		}
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	executor := &recordingToolExecutor{}
+	result, err := StreamText(t.Context(), stream.Input{
+		Model:    openai.New(provider.Options{APIKey: "fixture", BaseURL: server.URL}).Chat("gpt-4o"),
+		Tools:    tool.Set{"run_js": tool.New("run_js").Schema(json.RawMessage(`{"type":"object"}`)).Build()},
+		Executor: executor, MaxSteps: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corrections int
+	for event := range result.FullStream {
+		if e, ok := event.Data.(stream.ToolErrorEvent); ok {
+			if e.ToolCallID != "unknown" || e.ToolName != "platform.inspectApp" || !strings.Contains(message.ToolOutputText(e.Output), "unavailable tool") {
+				t.Fatalf("correction=%+v", e)
+			}
+			corrections++
+		}
+	}
+	if text, err := result.Text(); err != nil || text != "done" || corrections != 1 || calls.Load() != 3 || !reflect.DeepEqual(executor.calls, []string{"run_js"}) {
+		t.Fatalf("text=%q error=%v corrections=%d model requests=%d executions=%v", text, err, corrections, calls.Load(), executor.calls)
+	}
+	<-requests
+	second := <-requests
+	messages := second["messages"].([]any)
+	call := messages[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)
+	function := call["function"].(map[string]any)
+	output := messages[1].(map[string]any)
+	if call["id"] != "unknown" || function["name"] != "platform.inspectApp" || function["arguments"] != "{}" || output["role"] != "tool" || output["tool_call_id"] != "unknown" || !strings.Contains(output["content"].(string), "Available tools: run_js") {
+		t.Fatalf("provider correction transcript=%v", messages)
+	}
+}
 
 func TestCoreEmptyStreamFailure(t *testing.T) {
 	for _, streaming := range []bool{false, true} {
